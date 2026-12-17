@@ -1,0 +1,1171 @@
+import asyncio
+import logging
+import html
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import aiosqlite
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, FSInputFile
+
+BASE = Path(__file__).resolve().parent
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID_RAW = os.getenv("ADMIN_ID", "0").strip()
+try:
+    ADMIN_ID = int(ADMIN_ID_RAW or "0")
+except ValueError:
+    ADMIN_ID = 0
+    logging.warning("ADMIN_ID должен быть числовым Telegram ID; админ-функции отключены.")
+SUPPORT_ADMIN_IDS_RAW = os.getenv("SUPPORT_ADMIN_IDS", "").strip()
+try:
+    SUPPORT_ADMIN_IDS = {
+        int(value.strip())
+        for value in SUPPORT_ADMIN_IDS_RAW.split(",")
+        if value.strip()
+    }
+except ValueError:
+    SUPPORT_ADMIN_IDS = set()
+    logging.warning("SUPPORT_ADMIN_IDS должен содержать Telegram ID через запятую.")
+if not SUPPORT_ADMIN_IDS and ADMIN_ID:
+    SUPPORT_ADMIN_IDS = {ADMIN_ID}
+DB_PATH = os.getenv("DATABASE_PATH", str(BASE / "data" / "bot.sqlite3"))
+ANNA_LINK = os.getenv("ANNA_TELEGRAM", "https://t.me/HathorAnn")
+PAYMENT_DETAILS = os.getenv("PAYMENT_DETAILS", "Реквизиты для оплаты пока не добавлены. Напишите Анне для уточнения.")
+PORT = int(os.getenv("PORT", "10000"))
+FEEDBACK_DELAY_MINUTES = int(os.getenv("FEEDBACK_DELAY_MINUTES", "1440"))
+REMINDER_POLL_SECONDS = max(10, int(os.getenv("REMINDER_POLL_SECONDS", "30")))
+
+
+MEDIA_DIRS = {"images", "audio", "video"}
+
+
+def get_media_path(folder: str, filename: str | None, context: str) -> Path | None:
+    """Return a media path from the repository root, logging missing files."""
+    if not filename:
+        return None
+    if folder not in MEDIA_DIRS:
+        logging.error("Неизвестная папка медиа для %s: %s", context, folder)
+        return None
+
+    path = BASE / folder / filename
+    if not path.is_file():
+        logging.warning(
+            "Медиафайл не найден для %s: %s (ожидаемый путь: %s)",
+            context,
+            filename,
+            path,
+        )
+        return None
+    return path
+
+WELCOME = """Приветствую тебя в моём канале звуковых и сенсорных практик 💫
+
+Я — Анна Хатор.
+Проводить звуковые частоты и звукокоды — мой природный дар.
+
+Я пою на древнем языке, который напрямую влияет на состояние человека.
+
+Я дипломированный психолог, аромапсихолог и звукотерапевт.
+
+Опыт работы — 8 лет.
+Эксперт телеканала «Психология» (Москва).
+
+Сотрудничаю с отелями премиум-класса и wellness-центрами Крыма: Mriya Resort &amp; Spa, Luciano Wellness, «Благость», «Дана».
+Также обучаю профессии «Аромапсихолог».
+
+Через звукокоды и нейроароматы я помогаю возвращать:
+
+🫶 энергию жизни
+
+🫶 внутреннюю тишину
+
+🫶 ясный голос интуиции
+
+Если ты чувствуешь, что силы на исходе, внутри постоянный шум, а интуиция почти не слышна — это можно изменить.
+
+Рада, что ты здесь 🙏"""
+
+ABOUT = """<b>Приветствую тебя в моём канале звуковых и сенсорных практик 💫</b>
+
+<i>Я — Анна Хатор.
+Проводить звуковые частоты и звукокоды — мой природный дар.</i>
+
+Я пою на древнем языке, который напрямую влияет на состояние человека.
+
+Я дипломированный психолог, аромапсихолог и звукотерапевт.
+
+Опыт работы — 8 лет.
+Эксперт телеканала «Психология» (Москва).
+
+Сотрудничаю с отелями премиум-класса и wellness-центрами Крыма: Mriya Resort &amp; Spa, Luciano Wellness, «Благость», «Дана».
+Также обучаю профессии «Аромапсихолог».
+
+Через звукокоды и нейроароматы я помогаю возвращать:
+
+🫶 энергию жизни
+
+🫶 внутреннюю тишину
+
+🫶 ясный голос интуиции
+
+<i>Если ты чувствуешь, что силы на исходе, внутри постоянный шум, а интуиция почти не слышна —это можно изменить.</i>
+
+Рада, что ты здесь 🙏"""
+
+USAGE = """🎶 Рекомендации по использованию:
+
+Слушай в наушниках, лёжа или полулёжа, с закрытыми глазами.
+Можно добавить нейроаромат или эфирные масла: розу, сандал, ладан или кедр, если они тебе подходят.
+
+После прослушивания 1–2 минуты полежи в тишине и отметь ощущения в теле и смену состояния.
+
+Позволь звуку быть. Наблюдай за ощущениями и отпускай мысли, если это получается. Ты возьмёшь ровно столько, сколько позволишь себе 💖
+
+Слушай по отклику. После практики обязательно отправь рефлексию: расскажи, что заметил(а) в теле, мыслях и состоянии."""
+
+FREE = {
+    "activation": {
+        "title": "МОЛИТВА — АКТИВАЦИЯ",
+        "description": """Записала её в потоке.
+
+Это не просто слова. Каждое из них — код, который мягко распаковывает новое восприятие себя и жизни.
+
+Звуковой поток создаёт:
+💖 состояние присутствия.
+💖 состояние покоя и доверия.
+💖 замедляет поток мыслей.
+💖 меняет восприятие себя и жизни в целом.""",
+        "purpose": "Для ежедневного прослушивания и наблюдения за своим состоянием.",
+        "recommendations": """🎧 Слушай утром, как только проснулся, это задаст частоту всего дня.
+
+🎧 Слушай в наушниках, в спокойной обстановке, проживай каждое слово.
+
+✔️ Наблюдай, как откликается тело и меняется состояние после практики.
+
+✔️ Для стабильного результата рекомендую ежедневное прослушивание в течение месяца.
+
+✔️ Для усиления практики используй персональный аромат.
+
+‼️ Ежедневно веди рефлексию. Это даст ценность процессу и усилит связь с собой.""",
+        "audio": "activation.m4a", "image": None, "video": "molitva.mp4"
+    },
+    "relaxation": {
+        "title": "ПРАКТИКА — ЗВУКОКОД ЗАЗЕМЛЕНИЯ",
+        "description": """Когда внутри хаос —
+мысли скачут, тело будто «не твоё», а тревога сидит где-то в животе или между солнечным сплетением и горлом…
+
+Это потеря заземления.
+
+Звукокод ЗАЗЕМЛЕНИЯ создан именно для таких состояний.
+
+Он мягко, но точно:
+
+✔️ возвращает тебя в тело
+
+✔️ убирает тревожность
+
+✔️ собирает рассеянное внимание
+
+✔️ останавливает хаос мыслей
+
+✔️ снимает усталость
+
+✔️ убирает эмоциональные качели
+
+После практики ЗАЗЕМЛЕНИЯ появляется ощущение:
+
+«Я здесь. Я в теле. Я дома. Я в безопасности».
+
+Если чувствуешь, что не хватает внутренней опоры, постоянно «отлетаешь», эта практика вернёт связь с телом и поможет обрести силу и уверенность.""",
+        "purpose": "Для состояний внутреннего хаоса, тревожности, усталости и ощущения потери внутренней опоры.",
+        "recommendations": "Слушай в наушниках в спокойной обстановке. После прослушивания побудь 1–2 минуты в тишине и отметь ощущения в теле.",
+        "audio": "relaxation.mp3", "image": "relaxation.png", "video": "relaxation.mp4"
+    },
+    "pogruzhenie": {
+        "title": "Звукокод «Погружение»",
+        "description": """Иногда нужно не ещё одно усилие.
+А возможность наконец отключиться.
+От внешнего шума.
+От бесконечного потока мыслей.
+От ощущения, что ты постоянно «не здесь».
+Звукокод «Погружение» мягко забирает тебя внутрь.
+Он помогает:
+— отключиться от внешнего
+— вернуться в тело
+— активировать память души
+После практики появляется ощущение глубины и тишины.
+Будто ты снова оказался в своём настоящем центре —
+там, где не нужно ничего доказывать и объяснять.
+Просто быть.
+И помнить.
+
+🎶Рекомендации по использованию:
+
+Слушать в наушниках, лёжа или полулёжа с закрытыми глазами.
+Можно добавить ваш нейроаромат или эфирные масла (роза, сандал, ладан, кедр).
+
+После прослушивания 1–2 минуты просто полежать в тишине и отметить ощущения в теле и смену состояния.
+
+Позволь звуку быть. Просто пропускай его через себя, наблюдай, отпускай все мысли. Ты возьмёшь ровно столько, сколько позволишь себе 💖
+
+Слушай по отклику, столько раз сколько попросит тело.
+Каждое прослушивание работает на новом уровне.
+
+Рефлексия (обратная связь) после прослушивания обязательна. Таким образом вы даёте ценность процессу и раскрываете связь с собой.""",
+        "purpose": "Для практики внутреннего внимания.",
+        "recommendations": "После прослушивания обязательно отправь рефлексию.",
+        "audio": "pogruzhenie.mp3", "image": "pogruzhenie.png", "video": "pogruzhenie.mp4"
+    }
+}
+
+
+PAID = {
+    "grounding": {
+        "title": "Звукокод «Заземление»", "price": 888,
+        "description": """Когда внутри хаос —
+мысли скачут,
+тело будто «не твоё»,
+а тревога сидит где-то между солнечным сплетением и горлом…
+Это не характер.
+Это потеря заземления.
+Звукокод ЗАЗЕМЛЕНИЯ создан именно для таких состояний.
+Он мягко, но точно:
+— возвращает тебя в тело
+— убирает тревожность
+— собирает рассеянное внимание
+— останавливает хаос мыслей
+— снимает усталость
+— выравнивает эмоциональные качели
+После этой практики появляется ощущение:
+«Я здесь. Я на месте. Мне спокойно».
+Это не медитация «просто расслабиться».
+Это частотная настройка, которая возвращает опору.""",
+        "purpose": "Для состояний внутреннего хаоса, тревожности, усталости и рассеянного внимания.",
+        "includes": "Аудиозвукокод и рекомендации к практике.",
+        "recommendations": "Слушай в спокойной обстановке. После практики записывай ощущения в теле, мысли и чувства.",
+        "audio": "grounding.mp3", "image": "grounding.png"
+    },
+    "session": {
+        "title": "ОНЛАЙН СЕССИЯ + Персональный Звукокод", "price": 15000,
+        "description": """Есть состояния, которые невозможно сдвинуть общими практиками.
+Потому, что они слишком личные.
+Слишком глубоко свои.
+Персональный Звукокод создаётся именно под тебя после онлайн-сессии (1-1,5 часа). На онлайн-сессии мы работаем с состоянием и запросом.
+
+Как проходит работа:
+— Онлайн-сессия
+— Мягкое погружение, считывание и работа с текущим состоянием.
+— Звуковое погружение
+— Запись уникального звукокода, который рождается именно под тебя в этот момент
+
+В результате ты получаешь:
+— Перезагрузку состояния
+— Ясность, опору и тишину
+— Рождение в силе
+— Личный звукокод, который можно использовать дальше для закрепления и поддержки результата
+
+Это не готовый трек.
+Это звуковая частота, которая знает именно тебя.
+Инструмент работы с состоянием, который всегда под рукой.
+
+Запись на сессию в лс.""",
+        "purpose": "Индивидуальная работа с личным запросом.",
+        "includes": "Онлайн-сессия 1–1,5 часа и персональный звукокод.",
+        "recommendations": "Запись на сессию — в личные сообщения Анне.", "image": "session.png"
+    },
+    "intuition_capsule": {
+        "title": "Арома-звуковая капсула «ИНТУИЦИЯ. Сила внутренней тишины»", "price": 4800,
+        "description": """Внутри тебя уже есть все ответы.
+
+Но большинство из нас привыкли искать их снаружи:
+спрашивать советы, ориентироваться на чужое мнение,
+забывая, что настоящее знание приходит только с уровня Души.
+
+Когда связь с собой слабая,
+мы принимаем решения «как все».
+А нужны — свои.
+
+Арома-звуковая капсула
+«Интуиция. Сила внутренней тишины»
+
+Это мой авторский продукт —
+симбиоз натуральных масел и звуковых частот,
+который возвращает тебя в сердце.
+
+Он помогает:
+— остановить поток мыслей
+— войти во внутреннюю тишину
+— восстановить связь с собой
+— услышать голос интуиции
+
+Как работает:
+ты наносишь арома-масло по инструкции
+и слушаешь специальный звуковой поток.
+Через обоняние и вибрацию происходит мягкое погружение
+в глубину, где рождаются настоящие ответы.
+
+По почте ты получаешь арома-масло.
+Звуковой ряд и инструкция приходят онлайн.
+
+Если чувствуешь, что пора вернуть себе внутренний авторитет —
+ЖМИ НИЖЕ""",
+        "purpose": "Арома-звуковая практика для внутреннего внимания и тишины.",
+        "includes": "Арома-масло с доставкой по почте, звукокод «Интуиция» и инструкция онлайн. Звукокод входит в капсулу и отдельно в этом предложении не продаётся.",
+        "recommendations": "Стоимость капсулы — 4 800 ₽. После подтверждения оплаты звукокод и инструкция отправляются онлайн, арома-масло — по почте.", "image": "intuition_capsule.png", "audio": "intuition_sound.mp3"
+    },
+    "intuition_sound": {
+        "title": "Звукокод «Интуиция»", "price": None,
+        "description": """Этот звуковой поток создан, чтобы вернуть тебя к внутреннему источнику ответов.
+
+Он мягко снижает ментальный шум,
+углубляет дыхание
+и открывает пространство тишины,
+в котором начинает звучать голос Души.
+
+Звукокод помогает:
+— остановить поток мыслей
+— восстановить связь с собой
+— услышать интуитивные подсказки
+— принимать решения из ясности, а не из тревоги
+
+Это частота, которая возвращает внутренний авторитет.
+
+Слушай, когда нужно вспомнить,
+что все настоящие ответы — уже внутри.""",
+        "purpose": "Для практики внутренней тишины и самонаблюдения.",
+        "includes": "Звукокод «Интуиция» входит в арома-звуковую капсулу.",
+        "recommendations": "Отдельная продажа пока не включена. Звукокод отправляется в составе оплаченной капсулы.", "image": "intuition_sound.png"
+    }
+}
+
+def kb(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data=data) for label, data in row]
+        for row in rows
+    ])
+
+def bottom_menu():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Главная"), KeyboardButton(text="Бесплатные практики")],
+            [KeyboardButton(text="Платные практики"), KeyboardButton(text="Мои практики")],
+            [KeyboardButton(text="Ближайшее мероприятие")],
+            [KeyboardButton(text="Обо мне"), KeyboardButton(text="Связаться с Анной")],
+            [KeyboardButton(text="Поддержка")]
+        ], resize_keyboard=True, is_persistent=True, input_field_placeholder="Выбери раздел")
+
+async def send_welcome(target):
+    image = get_media_path("images", "welcome.png", "приветственное сообщение")
+    if image:
+        await target.answer_photo(FSInputFile(image), caption=WELCOME, reply_markup=bottom_menu())
+    else:
+        await target.answer(WELCOME, reply_markup=bottom_menu())
+
+
+async def send_about(target):
+    """Send Anna's profile text and introduction video from video/about.me.mp4."""
+    await target.answer(ABOUT, reply_markup=bottom_menu())
+    video_path = get_media_path("video", "about.me.mp4", "раздел «Обо мне»")
+    if video_path:
+        await target.answer_video(
+            FSInputFile(video_path),
+            caption="Небольшое знакомство с Анной Хатор 💛"
+        )
+    else:
+        await target.answer(
+            "Видео-знакомство пока недоступно. Попробуй заглянуть позже."
+        )
+
+async def get_event_text():
+    row = await db.run(
+        "SELECT content_value FROM bot_content WHERE content_key='upcoming_event'",
+        one=True
+    )
+    return row["content_value"] if row else ""
+
+
+async def send_event(target):
+    event_text = await get_event_text()
+    if event_text:
+        await target.answer(
+            "<b>Ближайшее мероприятие</b>\\n\\n" + html.escape(event_text),
+            reply_markup=bottom_menu()
+        )
+    else:
+        await target.answer(
+            "Информация о ближайшем мероприятии пока готовится 💫\\n"
+            "Загляни сюда немного позже.",
+            reply_markup=bottom_menu()
+        )
+
+
+def main_menu():
+    return kb([
+        [("Бесплатные практики", "free:list"), ("Платные практики", "paid:list")],
+        [("Обо мне", "about"), ("Мои практики", "mine")],
+        [("Ближайшее мероприятие", "event")],
+        [("Связаться с Анной", "contact"), ("Настройки", "settings")],
+        [("Поддержка", "support")]
+    ])
+
+def free_menu():
+    return kb([
+        [("Молитва-активация", "free:activation")],
+        [("Звукокод «Заземление»", "free:relaxation")],
+        [("Звукокод «Погружение»", "free:pogruzhenie")],
+        [("В главное меню", "home")]
+    ])
+
+def paid_menu():
+    return kb([
+        [("Звукокод «Заземление» — 888 ₽", "paid:grounding")],
+        [("Онлайн-сессия + персональный звукокод — 15 000 ₽", "paid:session")],
+        [("Арома-звуковая капсула «Интуиция» — 4 800 ₽", "paid:intuition_capsule")],
+        [("В главное меню", "home")]
+    ])
+
+def back_menu():
+    return kb([[("В главное меню", "home")]])
+
+def order_menu(pid):
+    return kb([[("Записаться / заказать в личных сообщениях", "order:"+pid)],
+               [("К платным практикам", "paid:list")]])
+
+def feedback_menu():
+    return kb([
+        [("Стало спокойнее", "fb:calm"), ("Почувствовал(а) изменения", "fb:change")],
+        [("Пока не заметил(а)", "fb:none"), ("Хочу рассказать подробнее", "fb:detail")]
+    ])
+
+
+def feedback_next_steps():
+    return kb([
+        [("Посмотреть платные практики", "paid:list")],
+        [("Ближайшее мероприятие", "event")],
+        [("Связаться с Анной", "contact")],
+        [("В главное меню", "home")]
+    ])
+
+def payment_menu(pid="grounding"):
+    return kb([
+        [("Реквизиты для оплаты", f"pay:details:{pid}")],
+        [("Я оплатил(а)", f"pay:claim:{pid}")],
+        [("Назад", "paid:list")]
+    ])
+
+def admin_payment_menu(req_id):
+    return kb([[("Подтвердить", f"admin:approve:{req_id}"),
+                ("Отклонить", f"admin:reject:{req_id}")]])
+
+def utcnow():
+    return datetime.now(timezone.utc).isoformat()
+
+class DB:
+    def __init__(self, path):
+        self.path = path
+
+    async def init(self):
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(self.path) as con:
+            await con.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS users(
+              user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+              joined_at TEXT NOT NULL, reminders_enabled INTEGER NOT NULL DEFAULT 1,
+              marketing_consent INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS entitlements(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+              product_id TEXT NOT NULL, acquired_at TEXT NOT NULL,
+              UNIQUE(user_id, product_id));
+            CREATE TABLE IF NOT EXISTS feedback(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+              practice_id TEXT NOT NULL, answer TEXT NOT NULL, details TEXT,
+              created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS payment_requests(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+              product_id TEXT NOT NULL, amount INTEGER NOT NULL,
+              status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
+              reviewed_at TEXT, reviewed_by INTEGER);
+            CREATE TABLE IF NOT EXISTS jobs(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+              kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '',
+              due_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+              created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pending_reflections(
+              user_id INTEGER PRIMARY KEY, practice_id TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pending_support(
+              user_id INTEGER PRIMARY KEY, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS support_reply_targets(
+              admin_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS bot_content(
+              content_key TEXT PRIMARY KEY, content_value TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(status,due_at);
+            """)
+            # Recover jobs interrupted by a previous process restart.
+            await con.execute("UPDATE jobs SET status='pending' WHERE status='processing'")
+            await con.commit()
+
+    async def run(self, sql, params=(), one=False, all_rows=False):
+        async with aiosqlite.connect(self.path) as con:
+            con.row_factory = aiosqlite.Row
+            cur = await con.execute(sql, params)
+            if one:
+                row = await cur.fetchone()
+                return dict(row) if row else None
+            if all_rows:
+                return [dict(r) for r in await cur.fetchall()]
+            await con.commit()
+            return cur.lastrowid
+
+    async def upsert_user(self, u):
+        await self.run("""INSERT INTO users(user_id,username,first_name,joined_at)
+          VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+          username=excluded.username,first_name=excluded.first_name""",
+          (u.id,u.username,u.first_name,utcnow()))
+
+    async def grant(self, uid, pid):
+        await self.run("INSERT OR IGNORE INTO entitlements(user_id,product_id,acquired_at) VALUES(?,?,?)",
+                       (uid,pid,utcnow()))
+
+    async def schedule(self, uid, kind, minutes, payload=""):
+        due=(datetime.now(timezone.utc)+timedelta(minutes=minutes)).isoformat()
+        await self.run("INSERT INTO jobs(user_id,kind,payload,due_at,status,created_at) VALUES(?,?,?,?,?,?)",
+                       (uid,kind,payload,due,"pending",utcnow()))
+
+db = DB(DB_PATH)
+
+async def send_practice(target, user, pid):
+    item=FREE.get(pid)
+    if not item:
+        return
+    image=item.get("image")
+    image_path = get_media_path("images", image, f"бесплатная практика {pid}: изображение")
+    if image_path:
+        await target.answer_photo(FSInputFile(image_path))
+    body=(f"<b>{item['title']}</b>\n\n{item['description']}\n\n"
+          f"<b>Для чего:</b>\n{item['purpose']}\n\n"
+          f"<b>Рекомендации:</b>\n{item['recommendations']}")
+    await target.answer(body, reply_markup=bottom_menu())
+    video=item.get("video")
+    video_path = get_media_path("video", video, f"бесплатная практика {pid}: видео")
+    if video_path:
+        await target.answer_video(FSInputFile(video_path), caption=f"Видео: {item['title']}")
+    audio=item.get("audio")
+    audio_path = get_media_path("audio", audio, f"бесплатная практика {pid}: аудио")
+    if audio_path:
+        await target.answer_audio(FSInputFile(audio_path), caption=item["title"])
+    elif audio:
+        await target.answer("Аудиозапись пока не добавлена.")
+    await db.run("""INSERT INTO pending_reflections(user_id,practice_id,created_at)
+      VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+      practice_id=excluded.practice_id,created_at=excluded.created_at""",(user.id,pid,utcnow()))
+    await target.answer("💗 После прослушивания побудь 1–2 минуты в тишине, а затем обязательно напиши рефлексию: что почувствовал(а), какие ощущения заметил(а) в теле и изменилось ли состояние.")
+    await db.grant(user.id,pid)
+    await db.schedule(user.id,"feedback",FEEDBACK_DELAY_MINUTES,pid)
+    await db.schedule(user.id,"discover",3*24*60,pid)
+
+bot_dp = Dispatcher()
+
+@bot_dp.message(CommandStart())
+async def start(m: Message):
+    await db.upsert_user(m.from_user)
+    arg=(m.text or "").partition(" ")[2].strip()
+    await send_welcome(m)
+    if arg in FREE:
+        await send_practice(m,m.from_user,arg)
+
+@bot_dp.message(F.text == "Главная")
+async def bottom_home(m: Message):
+    await send_welcome(m)
+
+@bot_dp.message(F.text == "Бесплатные практики")
+async def bottom_free(m: Message):
+    await m.answer("Бесплатные практики:",reply_markup=free_menu())
+
+@bot_dp.message(F.text == "Платные практики")
+async def bottom_paid(m: Message):
+    await m.answer("Платные продукты:",reply_markup=paid_menu())
+
+@bot_dp.message(F.text == "Мои практики")
+async def bottom_mine(m: Message):
+    rows=await db.run("SELECT product_id FROM entitlements WHERE user_id=? ORDER BY acquired_at DESC",(m.from_user.id,),all_rows=True)
+    names={**{k:v["title"] for k,v in FREE.items()},**{k:v["title"] for k,v in PAID.items()}}
+    buttons=[[(("Повторить: "+names.get(r["product_id"],r["product_id"])),"again:"+r["product_id"])] for r in rows if r["product_id"] in FREE]
+    buttons.append([("В главное меню","home")])
+    await m.answer("Твои практики:" if rows else "Пока у тебя нет полученных практик. Начни с бесплатных 💫",reply_markup=kb(buttons) if rows else main_menu())
+
+@bot_dp.message(F.text == "Ближайшее мероприятие")
+async def bottom_event(m: Message):
+    await send_event(m)
+
+
+@bot_dp.message(F.text == "Обо мне")
+async def bottom_about(m: Message):
+    await send_about(m)
+
+@bot_dp.message(F.text == "Связаться с Анной")
+async def bottom_contact(m: Message):
+    await m.answer(f"Связаться с Анной: {ANNA_LINK}",reply_markup=bottom_menu())
+
+
+@bot_dp.message(F.text == "Поддержка")
+async def bottom_support(m: Message):
+    await db.run(
+        "INSERT INTO pending_support(user_id,created_at) VALUES(?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET created_at=excluded.created_at",
+        (m.from_user.id, utcnow()),
+    )
+    await m.answer(
+        "Опиши, пожалуйста, что произошло. Например: не открывается практика или не приходит аудио. "
+        "Я передам сообщение службе поддержки.",
+        reply_markup=back_menu(),
+    )
+
+@bot_dp.message(Command("help"))
+async def help_cmd(m: Message):
+    await m.answer("Выбери раздел в меню ниже. Для связи с Анной нажми «Связаться с Анной».",reply_markup=main_menu())
+
+@bot_dp.callback_query(F.data=="home")
+async def home(c: CallbackQuery):
+    await send_welcome(c.message)
+    await c.answer()
+
+@bot_dp.callback_query(F.data=="free:list")
+async def free_list(c: CallbackQuery):
+    await c.message.answer("Бесплатные практики:",reply_markup=free_menu()); await c.answer()
+
+@bot_dp.callback_query(F.data.startswith("free:"))
+async def free_item(c: CallbackQuery):
+    await send_practice(c.message,c.from_user,c.data.split(":",1)[1]); await c.answer()
+
+@bot_dp.callback_query(F.data=="paid:list")
+async def paid_list(c: CallbackQuery):
+    await c.message.answer("Платные продукты:",reply_markup=paid_menu()); await c.answer()
+
+@bot_dp.callback_query(F.data.startswith("paid:"))
+async def paid_item(c: CallbackQuery):
+    pid=c.data.split(":",1)[1]
+    item=PAID.get(pid)
+    if not item:
+        await c.answer(); return
+    price=(f"\n\n<b>Стоимость: {item['price']:,} ₽</b>".replace(",", " ")
+           if item.get("price") else "")
+    image=item.get("image")
+    image_path = get_media_path("images", image, f"платный продукт {pid}: изображение")
+    if image_path:
+        await c.message.answer_photo(FSInputFile(image_path))
+    body=f"<b>{item['title']}</b>\n\n{item['description']}"
+    if item.get("purpose"): body+=f"\n\n<b>Для чего:</b>\n{item['purpose']}"
+    if item.get("includes"): body+=f"\n\n<b>Что входит:</b>\n{item['includes']}"
+    if item.get("recommendations"): body+=f"\n\n<b>Рекомендации:</b>\n{item['recommendations']}"
+    body+=price
+    if pid in {"grounding", "intuition_capsule"}:
+        await c.message.answer(body,reply_markup=payment_menu(pid))
+        # Материалы платного продукта отправляются только после подтверждения оплаты администратором.
+    elif pid == "intuition_sound":
+        await c.message.answer(
+            "Звукокод «Интуиция» входит в арома-звуковую капсулу и отдельно пока не продаётся.",
+            reply_markup=paid_menu()
+        )
+    else:
+        await c.message.answer(body+"\n\nДля записи или заказа напиши Анне в личные сообщения.",reply_markup=order_menu(pid))
+    await c.answer()
+
+@bot_dp.callback_query(F.data.startswith("order:"))
+async def order(c: CallbackQuery):
+    pid=c.data.split(":",1)[1]
+    title=PAID.get(pid,{}).get("title","продукт")
+    await c.message.answer(f"Чтобы оформить запись или заказ «{title}», напиши Анне: {ANNA_LINK}",reply_markup=back_menu())
+    await c.answer()
+
+@bot_dp.callback_query(F.data.startswith("pay:details"))
+async def pay_details(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid = parts[2] if len(parts) > 2 else "grounding"
+    item = PAID.get(pid)
+    if not item or not item.get("price"):
+        await c.answer("Не удалось определить продукт", show_alert=True)
+        return
+    await c.message.answer(
+        f"Реквизиты для оплаты «{item['title']}»\\n\\n"
+        + PAYMENT_DETAILS
+        + "\\n\\nПосле перевода нажми «Я оплатил(а)». Анна проверит оплату вручную.",
+        reply_markup=payment_menu(pid)
+    )
+    await c.answer()
+
+
+@bot_dp.callback_query(F.data.startswith("pay:claim"))
+async def pay_claim(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid = parts[2] if len(parts) > 2 else "grounding"
+    item = PAID.get(pid)
+    if not item or not item.get("price"):
+        await c.answer("Не удалось определить продукт", show_alert=True)
+        return
+    amount = item["price"]
+    existing = await db.run(
+        "SELECT id FROM payment_requests WHERE user_id=? AND product_id=? AND status='pending' ORDER BY id DESC LIMIT 1",
+        (c.from_user.id, pid), one=True
+    )
+    req_id = existing["id"] if existing else await db.run(
+        "INSERT INTO payment_requests(user_id,product_id,amount,status,created_at) VALUES(?,?,?,'pending',?)",
+        (c.from_user.id, pid, amount, utcnow())
+    )
+    await c.message.answer(
+        f"Заявка на проверку оплаты «{item['title']}» отправлена Анне. После подтверждения бот пришлёт доступ.",
+        reply_markup=back_menu()
+    )
+    if ADMIN_ID and not existing:
+        try:
+            await c.bot.send_message(
+                ADMIN_ID,
+                f"Новая заявка #{req_id}\\nПользователь: {c.from_user.full_name} (@{c.from_user.username or 'нет'})"
+                f"\\nПродукт: {item['title']} — {amount} ₽",
+                reply_markup=admin_payment_menu(req_id)
+            )
+        except Exception:
+            logging.exception("Не удалось уведомить администратора")
+    await c.answer("Заявка создана")
+
+
+@bot_dp.callback_query(F.data.startswith("admin:"))
+async def admin_review(c: CallbackQuery):
+    if not ADMIN_ID or c.from_user.id!=ADMIN_ID:
+        await c.answer("Нет доступа",show_alert=True); return
+    _,action,raw=c.data.split(":")
+    req=await db.run("SELECT * FROM payment_requests WHERE id=? AND status='pending'",(int(raw),),one=True)
+    if not req:
+        await c.answer("Заявка уже обработана",show_alert=True); return
+    status="approved" if action=="approve" else "rejected"
+    await db.run("UPDATE payment_requests SET status=?,reviewed_at=?,reviewed_by=? WHERE id=?",(status,utcnow(),c.from_user.id,req["id"]))
+    if status=="approved":
+        await db.grant(req["user_id"],req["product_id"])
+        await c.bot.send_message(
+            req["user_id"],
+            f"Оплата подтверждена 💛 Доступ к продукту «{PAID[req['product_id']]['title']}» открыт."
+        )
+        if req["product_id"] in {"grounding", "intuition_capsule"}:
+            product = PAID[req["product_id"]]
+            audio_name = product.get("audio")
+            audio_path = get_media_path("audio", audio_name, f"подтвержденная покупка {req['product_id']}")
+            if audio_path:
+                await c.bot.send_audio(
+                    req["user_id"],
+                    FSInputFile(audio_path),
+                    caption=product["title"]
+                )
+            else:
+                await c.bot.send_message(
+                    req["user_id"],
+                    "Оплата подтверждена 💛 Аудиофайл пока не загружен в бота. Анна отправит его отдельно."
+                )
+            if req["product_id"] == "intuition_capsule":
+                await c.bot.send_message(
+                    req["user_id"],
+                    "Арома-масло будет отправлено по почте. По вопросам доставки напиши Анне: " + ANNA_LINK
+                )
+        await c.message.edit_text(f"Заявка #{req['id']}: оплата подтверждена.")
+    else:
+        await c.bot.send_message(req["user_id"],"Не удалось подтвердить оплату. Пожалуйста, свяжись с Анной для уточнения.")
+        await c.message.edit_text(f"Заявка #{req['id']}: отклонена.")
+    await c.answer()
+
+@bot_dp.callback_query(F.data=="event")
+async def event_callback(c: CallbackQuery):
+    await send_event(c.message)
+    await c.answer()
+
+
+@bot_dp.callback_query(F.data=="about")
+async def about(c: CallbackQuery):
+    await send_about(c.message)
+    await c.answer()
+
+@bot_dp.callback_query(F.data=="contact")
+async def contact(c: CallbackQuery):
+    await c.message.answer(f"Связаться с Анной: {ANNA_LINK}",reply_markup=back_menu()); await c.answer()
+
+
+@bot_dp.callback_query(F.data == "support")
+async def support_callback(c: CallbackQuery):
+    await db.run(
+        "INSERT INTO pending_support(user_id,created_at) VALUES(?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET created_at=excluded.created_at",
+        (c.from_user.id, utcnow()),
+    )
+    await c.message.answer(
+        "Опиши, пожалуйста, что произошло. Например: не открывается практика или не приходит аудио. "
+        "Я передам сообщение службе поддержки.",
+        reply_markup=back_menu(),
+    )
+    await c.answer()
+
+@bot_dp.callback_query(F.data=="mine")
+async def mine(c: CallbackQuery):
+    rows=await db.run("SELECT product_id,acquired_at FROM entitlements WHERE user_id=? ORDER BY acquired_at DESC",(c.from_user.id,),all_rows=True)
+    names={**{k:v["title"] for k,v in FREE.items()},**{k:v["title"] for k,v in PAID.items()}}
+    if not rows:
+        await c.message.answer("Пока у тебя нет полученных практик. Начни с бесплатных 💫",reply_markup=main_menu())
+    else:
+        buttons=[]
+        for r in rows:
+            pid=r["product_id"]
+            if pid in FREE: buttons.append([(f"Повторить: {names.get(pid,pid)}",f"again:{pid}")])
+        buttons.append([("В главное меню","home")])
+        await c.message.answer("Твои бесплатные практики:",reply_markup=kb(buttons))
+    await c.answer()
+
+@bot_dp.callback_query(F.data.startswith("again:"))
+async def again(c: CallbackQuery):
+    pid=c.data.split(":",1)[1]
+    if pid in FREE: await send_practice(c.message,c.from_user,pid)
+    else: await c.answer("Эта практика пока недоступна для повторной отправки.",show_alert=True); return
+    await c.answer()
+
+@bot_dp.callback_query(F.data=="settings")
+async def settings(c: CallbackQuery):
+    row=await db.run("SELECT reminders_enabled,marketing_consent FROM users WHERE user_id=?",(c.from_user.id,),one=True)
+    if not row:
+        await db.upsert_user(c.from_user); row={"reminders_enabled":1,"marketing_consent":0}
+    await c.message.answer(
+        "Настройки:\n"
+        f"Напоминания: {'включены' if row['reminders_enabled'] else 'выключены'}\n"
+        f"Новости и предложения: {'включены' if row['marketing_consent'] else 'выключены'}\n\n"
+        "Команды:\n/reminders_on — включить напоминания\n/reminders_off — выключить\n/marketing_on — согласиться на новости\n/marketing_off — отказаться.",
+        reply_markup=back_menu())
+    await c.answer()
+
+@bot_dp.message(F.text.in_({"/reminders_on","/reminders_off","/marketing_on","/marketing_off"}))
+async def preferences(m: Message):
+    mapping={"/reminders_on":("reminders_enabled",1,"Напоминания включены."),
+             "/reminders_off":("reminders_enabled",0,"Напоминания выключены."),
+             "/marketing_on":("marketing_consent",1,"Новости включены."),
+             "/marketing_off":("marketing_consent",0,"Новости отключены.")}
+    col,val,reply=mapping[m.text]
+    await db.run(f"UPDATE users SET {col}=? WHERE user_id=?",(val,m.from_user.id))
+    await m.answer(reply,reply_markup=main_menu())
+
+@bot_dp.message(Command("admin"))
+async def admin_panel(m: Message):
+    if not ADMIN_ID or m.from_user.id!=ADMIN_ID: return
+    users=await db.run("SELECT COUNT(*) n FROM users",one=True)
+    pending=await db.run("SELECT COUNT(*) n FROM payment_requests WHERE status='pending'",one=True)
+    feedback=await db.run("SELECT COUNT(*) n FROM feedback",one=True)
+    consent=await db.run("SELECT COUNT(*) n FROM users WHERE marketing_consent=1",one=True)
+    await m.answer(f"<b>Панель администратора</b>\nПользователей: {users['n']}\nСогласились на новости: {consent['n']}\nЗаявок ожидают: {pending['n']}\nОтветов на практики: {feedback['n']}\n\nКоманды: /payments, /users, /feedback, /broadcast Текст, /welcome_broadcast, /event_set Текст, /event_show, /event_clear, /event_send")
+
+@bot_dp.message(Command("payments"))
+async def payments(m: Message):
+    if not ADMIN_ID or m.from_user.id!=ADMIN_ID: return
+    rows=await db.run("SELECT * FROM payment_requests ORDER BY id DESC LIMIT 20",all_rows=True)
+    await m.answer("\n".join(f"#{r['id']} user={r['user_id']} {r['product_id']} {r['amount']} ₽ — {r['status']}" for r in rows) or "Заявок пока нет.")
+
+@bot_dp.message(Command("users"))
+async def users(m: Message):
+    if not ADMIN_ID or m.from_user.id!=ADMIN_ID: return
+    rows=await db.run("SELECT user_id,username,first_name,joined_at FROM users ORDER BY joined_at DESC LIMIT 50",all_rows=True)
+    await m.answer("Последние пользователи:\n"+("\n".join(f"{r['user_id']} @{r['username'] or '-'} {r['first_name'] or ''}" for r in rows) or "Пока нет."))
+
+@bot_dp.message(Command("feedback"))
+async def feedback_admin(m: Message):
+    if not ADMIN_ID or m.from_user.id!=ADMIN_ID: return
+    rows=await db.run("SELECT * FROM feedback ORDER BY id DESC LIMIT 30",all_rows=True)
+    await m.answer("\n".join(f"#{r['id']} user {r['user_id']} [{r['practice_id']}]: {r['answer']} {r['details'] or ''}" for r in rows) or "Ответов пока нет.")
+
+async def send_marketing_broadcast(bot: Bot, body: str):
+    recipients = await db.run(
+        "SELECT user_id FROM users WHERE marketing_consent=1",
+        all_rows=True
+    )
+    sent = 0
+    failed = 0
+    for row in recipients:
+        try:
+            await bot.send_message(row["user_id"], body)
+            sent += 1
+            await asyncio.sleep(0.04)
+        except Exception:
+            failed += 1
+            logging.exception("Ошибка рассылки пользователю %s", row["user_id"])
+    return sent, failed, len(recipients)
+
+
+@bot_dp.message(Command("event_set"))
+async def event_set(m: Message):
+    if not ADMIN_ID or m.from_user.id != ADMIN_ID:
+        return
+    body = (m.text or "").partition(" ")[2].strip()
+    if not body:
+        await m.answer("Формат: /event_set Текст мероприятия")
+        return
+    await db.run(
+        "INSERT INTO bot_content(content_key,content_value,updated_at) VALUES('upcoming_event',?,?) "
+        "ON CONFLICT(content_key) DO UPDATE SET content_value=excluded.content_value,updated_at=excluded.updated_at",
+        (body, utcnow())
+    )
+    await m.answer("Описание ближайшего мероприятия сохранено. Оно появится в разделе «Ближайшее мероприятие».")
+
+
+@bot_dp.message(Command("event_show"))
+async def event_show(m: Message):
+    if not ADMIN_ID or m.from_user.id != ADMIN_ID:
+        return
+    body = await get_event_text()
+    await m.answer("<b>Текущее мероприятие:</b>\\n\\n" + (html.escape(body) if body else "Пока не задано."))
+
+
+@bot_dp.message(Command("event_clear"))
+async def event_clear(m: Message):
+    if not ADMIN_ID or m.from_user.id != ADMIN_ID:
+        return
+    await db.run("DELETE FROM bot_content WHERE content_key='upcoming_event'")
+    await m.answer("Информация о мероприятии удалена.")
+
+
+@bot_dp.message(Command("event_send"))
+async def event_send(m: Message):
+    if not ADMIN_ID or m.from_user.id != ADMIN_ID:
+        return
+    body = await get_event_text()
+    if not body:
+        await m.answer("Сначала добавь мероприятие командой /event_set Текст")
+        return
+    sent, failed, total = await send_marketing_broadcast(
+        m.bot, "<b>Ближайшее мероприятие</b>\\n\\n" + html.escape(body)
+    )
+    await m.answer(
+        f"Рассылка мероприятия завершена. Отправлено: {sent}, ошибок: {failed}, "
+        f"получателей с согласием: {total}."
+    )
+
+
+@bot_dp.message(Command("welcome_broadcast"))
+async def welcome_broadcast(m: Message):
+    if not ADMIN_ID or m.from_user.id != ADMIN_ID:
+        return
+    catalog = (
+        "\\n\\n<b>Практики и продукты:</b>\\n"
+        "• Бесплатные практики: Молитва-активация, Звукокод заземления, Погружение\\n"
+        "• Звукокод «Заземление» — 888 ₽\\n"
+        "• Онлайн-сессия + персональный звукокод — 15 000 ₽\\n"
+        "• Арома-звуковая капсула «Интуиция» — 4 800 ₽"
+    )
+    body = "<b>Обновление от Анны Хатор 💫</b>\\n\\n" + WELCOME + catalog
+    sent, failed, total = await send_marketing_broadcast(m.bot, body)
+    await m.answer(
+        f"Обновлённое приветствие отправлено. Отправлено: {sent}, ошибок: {failed}, "
+        f"получателей с согласием: {total}."
+    )
+
+
+@bot_dp.message(Command("broadcast"))
+async def broadcast(m: Message):
+    if not ADMIN_ID or m.from_user.id!=ADMIN_ID: return
+    body=(m.text or "").partition(" ")[2].strip()
+    if not body:
+        await m.answer("Формат: /broadcast Текст сообщения"); return
+    sent, failed, total = await send_marketing_broadcast(m.bot, body)
+    await m.answer(
+        f"Рассылка завершена: отправлено {sent}, ошибок: {failed}, "
+        f"получателей с согласием: {total}."
+    )
+
+@bot_dp.message(F.text & ~F.text.startswith("/"))
+async def capture_support_or_reflection(m: Message):
+    text = (m.text or "").strip()
+    menu_labels = {
+        "Главная", "Бесплатные практики", "Платные практики",
+        "Мои практики", "Обо мне", "Связаться с Анной", "Поддержка",
+        "Ближайшее мероприятие"
+    }
+    if text in menu_labels:
+        return
+
+    # First, check whether this user is writing to support.
+    support_pending = await db.run(
+        "SELECT user_id FROM pending_support WHERE user_id=?",
+        (m.from_user.id,), one=True,
+    )
+    if support_pending:
+        await db.run("DELETE FROM pending_support WHERE user_id=?", (m.from_user.id,))
+        if not SUPPORT_ADMIN_IDS:
+            await m.answer(
+                "Сейчас служба поддержки ещё не настроена. Пожалуйста, напиши Анне: " + ANNA_LINK
+            )
+            return
+        username = f"@{m.from_user.username}" if m.from_user.username else "не указан"
+        sent = 0
+        for admin_id in SUPPORT_ADMIN_IDS:
+            try:
+                await m.bot.send_message(
+                    admin_id,
+                    "🆘 <b>Новое обращение в поддержку</b>\n"
+                    f"Пользователь: {m.from_user.full_name}\n"
+                    f"Username: {username}\n"
+                    f"Telegram ID: <code>{m.from_user.id}</code>\n\n"
+                    f"Сообщение:\n{text}",
+                    reply_markup=kb([[('Ответить пользователю', f'support:reply:{m.from_user.id}')]]),
+                )
+                sent += 1
+            except Exception:
+                logging.exception("Не удалось отправить обращение администратору %s", admin_id)
+        if sent:
+            await m.answer("Спасибо! Обращение передано в поддержку. Мы ответим тебе здесь 💛")
+        else:
+            await m.answer("Не удалось передать обращение. Пожалуйста, напиши Анне: " + ANNA_LINK)
+        return
+
+    # Admin reply mode: the admin pressed the reply button and is now typing a response.
+    reply_target = await db.run(
+        "SELECT user_id FROM support_reply_targets WHERE admin_id=?",
+        (m.from_user.id,), one=True,
+    )
+    if reply_target:
+        try:
+            await m.bot.send_message(
+                reply_target["user_id"],
+                "💬 <b>Ответ службы поддержки:</b>\n\n" + text,
+            )
+            await db.run("DELETE FROM support_reply_targets WHERE admin_id=?", (m.from_user.id,))
+            await m.answer("Ответ отправлен пользователю.")
+        except Exception:
+            logging.exception("Не удалось отправить ответ службы поддержки")
+            await m.answer("Не удалось отправить ответ. Проверь, может ли пользователь получать сообщения от бота.")
+        return
+
+    pending=await db.run("SELECT practice_id FROM pending_reflections WHERE user_id=?",(m.from_user.id,),one=True)
+    if not pending:
+        return
+    await db.run("INSERT INTO feedback(user_id,practice_id,answer,details,created_at) VALUES(?,?,?,?,?)",
+                 (m.from_user.id,pending["practice_id"],"written_reflection",text,utcnow()))
+    await db.run("DELETE FROM pending_reflections WHERE user_id=?",(m.from_user.id,))
+    await m.answer(
+        "Спасибо за твою рефлексию 💗 Она сохранена. Бережно наблюдай за своими ощущениями.",
+        reply_markup=feedback_next_steps()
+    )
+
+
+@bot_dp.callback_query(F.data.startswith("support:reply:"))
+async def support_reply_start(c: CallbackQuery):
+    if c.from_user.id not in SUPPORT_ADMIN_IDS:
+        await c.answer("Нет доступа", show_alert=True)
+        return
+    try:
+        user_id = int(c.data.rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        await c.answer("Некорректный пользователь", show_alert=True)
+        return
+    await db.run(
+        "INSERT INTO support_reply_targets(admin_id,user_id,created_at) VALUES(?,?,?) "
+        "ON CONFLICT(admin_id) DO UPDATE SET user_id=excluded.user_id,created_at=excluded.created_at",
+        (c.from_user.id, user_id, utcnow()),
+    )
+    await c.message.answer(f"Напиши следующим сообщением ответ пользователю <code>{user_id}</code>.")
+    await c.answer()
+
+@bot_dp.callback_query(F.data.startswith("fb:"))
+async def feedback_choice(c: CallbackQuery):
+    answer=c.data.split(":",1)[1]
+    pending = await db.run("SELECT practice_id FROM pending_reflections WHERE user_id=?", (c.from_user.id,), one=True)
+    practice_id = pending["practice_id"] if pending else "recent"
+    await db.run("INSERT INTO feedback(user_id,practice_id,answer,created_at) VALUES(?,?,?,?)",
+                 (c.from_user.id,practice_id,answer,utcnow()))
+    await db.run("DELETE FROM pending_reflections WHERE user_id=?", (c.from_user.id,))
+    await c.message.answer(
+        "Спасибо за обратную связь 💛\\n\\n"
+        "Если захочешь продолжить знакомство с практиками, выбери следующий шаг:",
+        reply_markup=feedback_next_steps()
+    )
+    await c.answer("Ответ сохранён")
+
+async def reminder_loop(bot: Bot):
+    while True:
+        try:
+            jobs=await db.run("SELECT * FROM jobs WHERE status='pending' AND due_at<=? ORDER BY id LIMIT 50",(utcnow(),),all_rows=True)
+            for job in jobs:
+                await db.run("UPDATE jobs SET status='processing' WHERE id=?",(job["id"],))
+                user=await db.run("SELECT reminders_enabled FROM users WHERE user_id=?",(job["user_id"],),one=True)
+                if not user or not user["reminders_enabled"]:
+                    await db.run("UPDATE jobs SET status='skipped' WHERE id=?",(job["id"],)); continue
+                try:
+                    if job["kind"]=="feedback":
+                        await bot.send_message(job["user_id"],"Как тебе практика? Поделись, что ты заметил(а) после прослушивания.",reply_markup=feedback_menu())
+                    elif job["kind"]=="discover":
+                        await bot.send_message(
+                            job["user_id"],
+                            "Если захочется продолжить знакомство со звучанием, загляни в другие практики и продукты 💫",
+                            reply_markup=feedback_next_steps()
+                        )
+                    await db.run("UPDATE jobs SET status='sent' WHERE id=?",(job["id"],))
+                except Exception:
+                    logging.exception("Ошибка отправки напоминания")
+                    await db.run("UPDATE jobs SET status='pending' WHERE id=?",(job["id"],))
+        except Exception:
+            logging.exception("Ошибка фоновых напоминаний")
+        await asyncio.sleep(REMINDER_POLL_SECONDS)
+
+async def health(_request):
+    return web.json_response({"status":"ok","service":"mirpraktikbot"})
+
+async def run_http():
+    app=web.Application()
+    app.router.add_get("/",health)
+    app.router.add_get("/health",health)
+    runner=web.AppRunner(app)
+    await runner.setup()
+    site=web.TCPSite(runner,"0.0.0.0",PORT)
+    await site.start()
+    logging.info("HTTP health server listening on 0.0.0.0:%s",PORT)
+    return runner
+
+def audit_media():
+    expected = {
+        "images": [
+            "welcome.png", "grounding.png", "intuition_capsule.png",
+            "intuition_sound.png", "pogruzhenie.png", "relaxation.png",
+            "session.png",
+        ],
+        "audio": [
+            "activation.m4a", "grounding.mp3", "pogruzhenie.mp3",
+            "relaxation.mp3", "intuition_sound.mp3",
+        ],
+        "video": [
+            "about.me.mp4", "molitva.mp4", "pogruzhenie.mp4",
+            "relaxation.mp4",
+        ],
+    }
+    for folder, filenames in expected.items():
+        for filename in filenames:
+            path = BASE / folder / filename
+            if path.is_file():
+                logging.info("Медиа найдено: %s", path.relative_to(BASE))
+            else:
+                logging.warning("Медиа отсутствует: %s", path.relative_to(BASE))
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения Render.")
+    audit_media()
+    await db.init()
+    bot=Bot(BOT_TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    http_runner=await run_http()
+    reminders=asyncio.create_task(reminder_loop(bot))
+    try:
+        logging.info("Bot is starting polling")
+        await bot_dp.start_polling(bot)
+    finally:
+        reminders.cancel()
+        await asyncio.gather(reminders,return_exceptions=True)
+        await http_runner.cleanup()
+        await bot.session.close()
+
+if __name__=="__main__":
+    asyncio.run(main())
