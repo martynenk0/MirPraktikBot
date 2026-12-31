@@ -13,8 +13,9 @@ from aiohttp import web, ClientSession, ClientTimeout, BasicAuth
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, FSInputFile, LabeledPrice, PreCheckoutQuery
+from aiogram.types import Message, CallbackQuery, ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, FSInputFile, LabeledPrice, PreCheckoutQuery
 
 BASE = Path(__file__).resolve().parent
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -59,7 +60,7 @@ YOOKASSA_VAT_CODE = int(os.getenv("YOOKASSA_VAT_CODE", "1"))                 # 1
 #  ВНИМАНИЕ: не выкладывайте этот файл в открытый репозиторий.
 # ============================================================
 YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "1570984").strip()
-YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "live_Nkm6G-qP546ClL7wwvvZ8m2B-BhMwnaDK0uKxi9ZeHs").strip()
+YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "").strip()
 YOOKASSA_API = "https://api.yookassa.ru/v3/payments"
 YOOKASSA_POLL_SECONDS = 15
 WAITING_EMAIL: dict[int, str] = {}  # user_id -> product_id (только если включены чеки)
@@ -70,6 +71,10 @@ def yk_api_enabled() -> bool:
 
 
 async def yk_request(method: str, url: str, **kwargs) -> dict:
+    if not yk_api_enabled():
+        # A legacy pending order may still be polled even when API credentials were
+        # removed. Reject locally: no provider request, payment change or fulfillment.
+        raise RuntimeError("API ЮKassa не настроен: проверьте переменные окружения Render.")
     async with ClientSession(auth=BasicAuth(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY),
                              timeout=ClientTimeout(total=20)) as session:
         async with session.request(method, url, **kwargs) as resp:
@@ -90,6 +95,16 @@ INVOICE_INFO = {
 }
 FEEDBACK_DELAY_MINUTES = int(os.getenv("FEEDBACK_DELAY_MINUTES", "1440"))
 REMINDER_POLL_SECONDS = max(10, int(os.getenv("REMINDER_POLL_SECONDS", "30")))
+
+# SETUP: numeric ID of Anna's private *channel*, not a username/invite link.
+# The invite link must request approval; the bot needs the can_invite_users admin right.
+# An unset or malformed setting disables the entire join handler, including retries.
+_join_channel = os.getenv("JOIN_REQUEST_CHANNEL_ID", "").strip()
+JOIN_REQUEST_CHANNEL_ID = int(_join_channel) if re.fullmatch(r"-[1-9][0-9]{0,15}", _join_channel) else None
+if _join_channel and JOIN_REQUEST_CHANNEL_ID is None:
+    logging.warning("Некорректный JOIN_REQUEST_CHANNEL_ID: заявки не обрабатываются.")
+JOIN_OFFER_1 = "join_offer_1"
+JOIN_OFFER_2 = "join_offer_2"
 
 
 MEDIA_DIRS = {"images", "audio", "video"}
@@ -663,8 +678,18 @@ class DB:
               product_id TEXT NOT NULL, amount INTEGER NOT NULL,
               status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(status,due_at);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_join_offer_once ON jobs(user_id,kind)
+              WHERE kind IN ('join_offer_1','join_offer_2');
+            CREATE TABLE IF NOT EXISTS join_requests(
+              channel_id INTEGER NOT NULL, user_id INTEGER NOT NULL, requested_at INTEGER NOT NULL,
+              phase TEXT NOT NULL, retry_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY(channel_id,user_id));
+            CREATE INDEX IF NOT EXISTS idx_join_retry ON join_requests(channel_id,phase,retry_at);
             """)
-            # Recover jobs interrupted by a previous process restart.
+            # Promotional sends are claimed *before* Telegram I/O. If the response was
+            # lost, do not re-send on startup. Ordinary reminder jobs retain their policy.
+            await con.execute("UPDATE jobs SET status='unknown' WHERE status='dispatching' AND kind IN ('join_offer_1','join_offer_2','discover')")
+            await con.execute("UPDATE jobs SET status='unknown' WHERE status='processing' AND kind='discover'")
             await con.execute("UPDATE jobs SET status='pending' WHERE status='processing'")
             await con.commit()
 
@@ -686,12 +711,64 @@ class DB:
           username=excluded.username,first_name=excluded.first_name""",
           (u.id,u.username,u.first_name,utcnow()))
 
+    async def changed(self, sql, params=()):
+        """One atomic compare-and-set; rowcount, unlike lastrowid, works for UPDATE."""
+        async with aiosqlite.connect(self.path) as con:
+            cur = await con.execute(sql, params)
+            await con.commit()
+            return cur.rowcount > 0
+
+    async def set_offers(self, uid, enabled):
+        # Consent and scheduling/cancellation commit together. No retroactive mass send.
+        now = datetime.now(timezone.utc)
+        async with aiosqlite.connect(self.path) as con:
+            await con.execute("UPDATE users SET marketing_consent=? WHERE user_id=?", (int(enabled),uid))
+            if not enabled:
+                await con.execute("""UPDATE jobs SET status='cancelled' WHERE user_id=? 
+                    AND kind IN ('join_offer_1','join_offer_2','discover') AND status='pending'""",(uid,))
+            else:
+                # Only cancelled, never-dispatched stages may be resumed by explicit re-opt-in.
+                for kind, days in ((JOIN_OFFER_1,2),(JOIN_OFFER_2,7)):
+                    await con.execute("""UPDATE jobs SET status='pending',due_at=? WHERE user_id=?
+                        AND kind=? AND status='cancelled'""",
+                        ((now+timedelta(days=days)).isoformat(),uid,kind))
+                await con.execute("""INSERT OR IGNORE INTO jobs(user_id,kind,due_at,created_at)
+                    SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM users WHERE user_id=? AND marketing_consent=1)""",
+                    (uid,JOIN_OFFER_1,(now+timedelta(days=2)).isoformat(),now.isoformat(),uid))
+                await con.execute("""INSERT OR IGNORE INTO jobs(user_id,kind,due_at,created_at)
+                    SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE user_id=?
+                    AND kind='join_offer_1' AND status='sent')""",
+                    (uid,JOIN_OFFER_2,(now+timedelta(days=7)).isoformat(),now.isoformat(),uid))
+                # This chain replaces overlapping old promotional discovery reminders.
+                await con.execute("UPDATE jobs SET status='skipped' WHERE user_id=? AND kind='discover' AND status='pending'",(uid,))
+            await con.commit()
+
+    async def finish_offer(self, job):
+        # Date stage 2 from actual delivery of stage 1: no back-to-back offers after downtime.
+        now = datetime.now(timezone.utc)
+        async with aiosqlite.connect(self.path) as con:
+            await con.execute("UPDATE jobs SET status='sent' WHERE id=? AND status IN ('dispatching','unknown')",(job["id"],))
+            if job["kind"] == JOIN_OFFER_1:
+                await con.execute("""INSERT OR IGNORE INTO jobs(user_id,kind,due_at,created_at)
+                    SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM users WHERE user_id=? AND marketing_consent=1)""",
+                    (job["user_id"],JOIN_OFFER_2,(now+timedelta(days=7)).isoformat(),now.isoformat(),job["user_id"]))
+            await con.commit()
+
     async def grant(self, uid, pid):
         await self.run("INSERT OR IGNORE INTO entitlements(user_id,product_id,acquired_at) VALUES(?,?,?)",
                        (uid,pid,utcnow()))
 
     async def schedule(self, uid, kind, minutes, payload=""):
         due=(datetime.now(timezone.utc)+timedelta(minutes=minutes)).isoformat()
+        if kind == "discover":
+            # Keep the older per-practice reminder for existing opt-ins only; playing
+            # several audios shouldn't enqueue a pile of simultaneous promotions.
+            await self.run("""INSERT INTO jobs(user_id,kind,payload,due_at,created_at)
+                SELECT ?,'discover',?,?,? WHERE EXISTS(SELECT 1 FROM users WHERE user_id=? AND marketing_consent=1)
+                AND NOT EXISTS(SELECT 1 FROM jobs WHERE user_id=? AND
+                  (kind IN ('join_offer_1','join_offer_2') OR (kind='discover' AND status IN ('pending','dispatching'))))""",
+                (uid,payload,due,utcnow(),uid,uid))
+            return
         await self.run("INSERT INTO jobs(user_id,kind,payload,due_at,status,created_at) VALUES(?,?,?,?,?,?)",
                        (uid,kind,payload,due,"pending",utcnow()))
 
@@ -729,11 +806,131 @@ async def send_practice(target, user, pid):
 
 bot_dp = Dispatcher()
 
+def _ts():
+    return int(datetime.now(timezone.utc).timestamp())
+
+
+async def approve_pending_join(bot, channel_id, uid, requested_at):
+    if not JOIN_REQUEST_CHANNEL_ID or channel_id != JOIN_REQUEST_CHANNEL_ID:
+        return
+    key = (channel_id, uid, requested_at)
+    now = _ts()
+    # A finite lease lets a restarted worker finish approval without repeating the DM.
+    claimed = await db.changed("""UPDATE join_requests SET phase='approving', attempts=attempts+1,retry_at=?
+        WHERE channel_id=? AND user_id=? AND requested_at=? AND phase IN ('pending','welcoming','approving')
+        AND retry_at<=?""", (now+90,*key,now))
+    if not claimed:
+        return
+    row = await db.run("SELECT attempts FROM join_requests WHERE channel_id=? AND user_id=? AND requested_at=?", key, one=True)
+    if not row:
+        return  # superseded by a more recent application
+    attempt = row["attempts"]
+    phase, delay = "approved", 0
+    try:
+        await bot.approve_chat_join_request(chat_id=channel_id, user_id=uid, request_timeout=15)
+    except TelegramBadRequest as exc:
+        # Telegram also returns these when the applicant withdrew or another admin
+        # resolved the request. They need no retries and do not prove *our* approval.
+        if any(s in str(exc.message).lower() for s in ("hide_requester_missing","user_already_participant","user already participant","join request not found")):
+            phase = "resolved"
+        else:
+            phase = "failed"
+    except TelegramForbiddenError:
+        phase = "failed"  # admin permission is missing; retrying every poll will not fix this
+    except TelegramRetryAfter as exc:
+        phase, delay = "pending", int(exc.retry_after)+1
+    except Exception as exc:
+        phase, delay = "pending", min(30 * 2**min(attempt-1,4), 300)
+        logging.warning("Не удалось подтвердить заявку (%s), попытка %s.", type(exc).__name__,attempt)
+    if phase == "pending" and (attempt >= 5 or now + delay > requested_at + 1800):
+        phase = "failed"
+    if phase == "failed":
+        logging.warning("Заявка не одобрена автоматически; проверьте доступ бота и заявки в канале.")
+    await db.changed("""UPDATE join_requests SET phase=?,retry_at=? WHERE channel_id=? AND user_id=?
+        AND requested_at=? AND phase='approving' AND attempts=?""", (phase, _ts()+delay, *key, attempt))
+
+
+@bot_dp.chat_join_request()
+async def channel_join_request(req: ChatJoinRequest, bot: Bot):
+    if not JOIN_REQUEST_CHANNEL_ID or req.chat.id != JOIN_REQUEST_CHANNEL_ID or req.chat.type != "channel":
+        return
+    now, requested_at = _ts(), int(req.date.timestamp())
+    key = (req.chat.id, req.from_user.id, requested_at)
+    # A replay or a duplicate update can't DM a second time. A later genuine request
+    # by the same person *can* be welcomed again, without resubscribing to offers.
+    won = await db.changed("""INSERT INTO join_requests(channel_id,user_id,requested_at,phase,retry_at)
+        VALUES(?,?,?,'welcoming',?) ON CONFLICT(channel_id,user_id) DO UPDATE SET
+        requested_at=excluded.requested_at, phase='welcoming', retry_at=excluded.retry_at, attempts=0
+        WHERE excluded.requested_at>join_requests.requested_at""", (*key,now+90))
+    if not won:
+        return
+    # Telegram's temporary private chat is available for about five minutes and only
+    # while the request is pending. Never send this first DM to from_user.id instead.
+    if 0 <= now-requested_at < 300:
+        try:
+            me = await asyncio.wait_for(bot.me(), timeout=6)
+            link = f"https://t.me/{me.username}?start=welcome" if me.username else None
+        except Exception:
+            link = None
+        markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть практики",url=link)]]) if link else None
+        try:
+            await bot.send_message(req.user_chat_id,
+                "Привет! Это бот Анны Хатор. Твоя заявка в канал «Мир практик» получена. "
+                + ("Если хочешь познакомиться с практиками, нажми кнопку ниже, затем «Начать»."
+                   if link else "Чтобы познакомиться с практиками, отправь сюда /start welcome."),
+                reply_markup=markup,request_timeout=12)
+        except Exception as exc:
+            logging.info("Приветствие по заявке не доставлено (%s); одобрение продолжается.",type(exc).__name__)
+    await db.changed("""UPDATE join_requests SET phase='pending',retry_at=0 WHERE channel_id=?
+        AND user_id=? AND requested_at=? AND phase='welcoming'""",key)
+    await approve_pending_join(bot,*key)
+
+
+async def retry_join_approvals(bot):
+    if not JOIN_REQUEST_CHANNEL_ID:
+        return
+    now = _ts()
+    # Don't resolve an old/withdrawn request after long downtime on recycled user/chat IDs.
+    await db.changed("""UPDATE join_requests SET phase='expired' WHERE channel_id=?
+        AND requested_at<? AND phase IN ('pending','approving','welcoming') AND retry_at<=?""",
+        (JOIN_REQUEST_CHANNEL_ID,now-1800,now))
+    rows = await db.run("""SELECT channel_id,user_id,requested_at FROM join_requests WHERE channel_id=?
+        AND phase IN ('pending','approving','welcoming') AND retry_at<=? ORDER BY retry_at LIMIT 20""",
+        (JOIN_REQUEST_CHANNEL_ID,now),all_rows=True)
+    for r in rows:
+        await approve_pending_join(bot,r["channel_id"],r["user_id"],r["requested_at"])
+
+
+def offers_menu(enabled):
+    return kb([[("Бесплатные практики","free:list")],[("Платные продукты","paid:list")],
+               [("Отключить предложения","join:offers:off") if enabled else ("Хочу получать предложения","join:offers:on")]])
+
+
+@bot_dp.callback_query(F.data.in_({"join:offers:on","join:offers:off"}))
+async def join_offers(c: CallbackQuery):
+    if not c.message or c.message.chat.type != "private" or c.message.chat.id != c.from_user.id:
+        await c.answer("Открой личный чат с ботом.",show_alert=True)
+        return
+    enabled = c.data == "join:offers:on"
+    await db.upsert_user(c.from_user)
+    await db.set_offers(c.from_user.id,enabled)
+    await c.answer()
+    await c.message.answer("Предложения включены. Отказаться можно в любой момент: /marketing_off."
+        if enabled else "Предложения отключены. Практики по-прежнему доступны.",
+        reply_markup=offers_menu(enabled))
+
+
 @bot_dp.message(CommandStart())
 async def start(m: Message):
     await db.upsert_user(m.from_user)
     arg=(m.text or "").partition(" ")[2].strip()
     await send_welcome(m)
+    if arg == "welcome" and m.chat.type == "private":
+        u=await db.run("SELECT marketing_consent FROM users WHERE user_id=?",(m.from_user.id,),one=True)
+        await m.answer("С чего хочешь начать? Бесплатно доступны молитва-активация, «Расслабление» и «Погружение». "
+            "В платном разделе есть «Заземление», личная сессия с Анной и капсула «Интуиция».\n\n"
+            "Если включишь предложения, я пришлю две подборки: первую через два дня, вторую ещё через неделю. "
+            "Они не обязательны: оба раздела уже открыты.",reply_markup=offers_menu(bool(u and u["marketing_consent"])))
     if arg in FREE:
         await send_practice(m,m.from_user,arg)
 
@@ -1231,7 +1428,14 @@ async def preferences(m: Message):
              "/marketing_on":("marketing_consent",1,"Новости включены."),
              "/marketing_off":("marketing_consent",0,"Новости отключены.")}
     col,val,reply=mapping[m.text]
-    await db.run(f"UPDATE users SET {col}=? WHERE user_id=?",(val,m.from_user.id))
+    if col == "marketing_consent" and m.chat.type != "private":
+        await m.answer("Настроить предложения можно в личном чате с ботом.")
+        return
+    await db.upsert_user(m.from_user)
+    if col == "marketing_consent":
+        await db.set_offers(m.from_user.id, bool(val))
+    else:
+        await db.run(f"UPDATE users SET {col}=? WHERE user_id=?",(val,m.from_user.id))
     await m.answer(reply,reply_markup=main_menu())
 
 @bot_dp.message(Command("admin"))
@@ -1467,30 +1671,71 @@ async def feedback_choice(c: CallbackQuery):
     )
     await c.answer("Ответ сохранён")
 
+async def process_due_jobs(bot: Bot):
+    jobs=await db.run("SELECT * FROM jobs WHERE status='pending' AND due_at<=? ORDER BY due_at,id LIMIT 50",(utcnow(),),all_rows=True)
+    for job in jobs:
+        jid,uid,kind=job["id"],job["user_id"],job["kind"]
+        promotion=kind in (JOIN_OFFER_1,JOIN_OFFER_2,"discover")
+        if promotion:
+            # One atomic claim includes a *current* opt-in; pending jobs alone are never consent.
+            # Ambiguous transport errors are terminal to avoid sending the same offer twice.
+            claimed=await db.changed("""UPDATE jobs SET status='dispatching' WHERE id=? AND status='pending'
+                AND EXISTS(SELECT 1 FROM users WHERE user_id=? AND marketing_consent=1 AND reminders_enabled=1)
+                AND (kind!='discover' OR NOT EXISTS(SELECT 1 FROM jobs AS other WHERE other.user_id=?
+                    AND (other.kind IN ('join_offer_1','join_offer_2') OR (other.kind='discover'
+                        AND other.status IN ('dispatching','sent','unknown') AND other.due_at>=?))))""",
+                (jid,uid,uid,(datetime.now(timezone.utc)-timedelta(days=7)).isoformat()))
+            if not claimed:
+                await db.changed("UPDATE jobs SET status='skipped' WHERE id=? AND status='pending'",(jid,))
+                continue
+            if kind==JOIN_OFFER_1:
+                text="Удалось попробовать первую практику? Если хочешь ещё одну, начни с «Расслабления» или выбери другую бесплатно."
+                markup=kb([[("Посмотреть «Расслабление»","free:relaxation")],[("Все бесплатные практики","free:list")],
+                           [("Отключить предложения","join:offers:off")]])
+            elif kind==JOIN_OFFER_2:
+                text="Если захочешь продолжить, у Анны есть «Заземление», личная сессия и капсула «Интуиция». Описание и цены в каталоге. Это последняя подборка."
+                markup=offers_menu(True)
+            else:
+                text="Если захочется продолжить знакомство со звучанием, загляни в другие практики и продукты 💫"
+                markup=offers_menu(True)
+            try:
+                await bot.send_message(uid,text,reply_markup=markup)
+            except TelegramRetryAfter as exc:
+                # A 429 explicitly rejected the send, so retrying it is safe.
+                due=(datetime.now(timezone.utc)+timedelta(seconds=max(1,int(exc.retry_after))+1)).isoformat()
+                await db.changed("""UPDATE jobs SET status='pending',due_at=? WHERE id=? AND status='dispatching'
+                    AND EXISTS(SELECT 1 FROM users WHERE user_id=? AND marketing_consent=1)""",(due,jid,uid))
+            except Exception as exc:
+                await db.changed("UPDATE jobs SET status='unknown' WHERE id=? AND status='dispatching'",(jid,))
+                logging.warning("Предложение не повторяется после неопределённой доставки (%s).",type(exc).__name__)
+            else:
+                # If local persistence fails *after* Telegram sends, the dispatch claim
+                # remains terminal; do not convert it to pending.
+                await db.finish_offer(job)
+            continue
+        if not await db.changed("UPDATE jobs SET status='processing' WHERE id=? AND status='pending'",(jid,)):
+            continue
+        user=await db.run("SELECT reminders_enabled FROM users WHERE user_id=?",(uid,),one=True)
+        if not user or not user["reminders_enabled"]:
+            await db.run("UPDATE jobs SET status='skipped' WHERE id=?",(jid,)); continue
+        try:
+            if kind=="feedback":
+                await bot.send_message(uid,"Как тебе практика? Поделись, что ты заметил(а) после прослушивания.",reply_markup=feedback_menu())
+            await db.run("UPDATE jobs SET status='sent' WHERE id=?",(jid,))
+        except TelegramForbiddenError:
+            await db.run("UPDATE jobs SET status='skipped' WHERE id=?",(jid,))
+        except Exception:
+            logging.exception("Ошибка отправки напоминания")
+            await db.run("UPDATE jobs SET status='pending' WHERE id=?",(jid,))
+
+
 async def reminder_loop(bot: Bot):
     while True:
         try:
-            jobs=await db.run("SELECT * FROM jobs WHERE status='pending' AND due_at<=? ORDER BY id LIMIT 50",(utcnow(),),all_rows=True)
-            for job in jobs:
-                await db.run("UPDATE jobs SET status='processing' WHERE id=?",(job["id"],))
-                user=await db.run("SELECT reminders_enabled FROM users WHERE user_id=?",(job["user_id"],),one=True)
-                if not user or not user["reminders_enabled"]:
-                    await db.run("UPDATE jobs SET status='skipped' WHERE id=?",(job["id"],)); continue
-                try:
-                    if job["kind"]=="feedback":
-                        await bot.send_message(job["user_id"],"Как тебе практика? Поделись, что ты заметил(а) после прослушивания.",reply_markup=feedback_menu())
-                    elif job["kind"]=="discover":
-                        await bot.send_message(
-                            job["user_id"],
-                            "Если захочется продолжить знакомство со звучанием, загляни в другие практики и продукты 💫",
-                            reply_markup=feedback_next_steps()
-                        )
-                    await db.run("UPDATE jobs SET status='sent' WHERE id=?",(job["id"],))
-                except Exception:
-                    logging.exception("Ошибка отправки напоминания")
-                    await db.run("UPDATE jobs SET status='pending' WHERE id=?",(job["id"],))
+            await retry_join_approvals(bot)
+            await process_due_jobs(bot)
         except Exception:
-            logging.exception("Ошибка фоновых напоминаний")
+            logging.exception("Ошибка фоновой обработки")
         await asyncio.sleep(REMINDER_POLL_SECONDS)
 
 async def health(_request):
@@ -1540,15 +1785,18 @@ async def main():
     await db.init()
     bot=Bot(BOT_TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     http_runner=await run_http()
-    reminders=asyncio.create_task(reminder_loop(bot))
-    payments_task=asyncio.create_task(yk_poll_loop(bot))
+    background=[asyncio.create_task(reminder_loop(bot))]
+    if yk_api_enabled():
+        background.append(asyncio.create_task(yk_poll_loop(bot)))
+    else:
+        logging.warning("API ЮKassa не настроен: проверка заказов по ссылке приостановлена; существующие заказы сохранены.")
     try:
         logging.info("Bot is starting polling")
         await bot_dp.start_polling(bot)
     finally:
-        reminders.cancel()
-        payments_task.cancel()
-        await asyncio.gather(reminders,payments_task,return_exceptions=True)
+        for task in background:
+            task.cancel()
+        await asyncio.gather(*background,return_exceptions=True)
         await http_runner.cleanup()
         await bot.session.close()
 
