@@ -875,9 +875,11 @@ async def channel_join_request(req: ChatJoinRequest, bot: Bot):
         markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть практики",url=link)]]) if link else None
         try:
             await bot.send_message(req.user_chat_id,
-                "Привет! Это бот Анны Хатор. Твоя заявка в канал «Мир практик» получена. "
-                + ("Если хочешь познакомиться с практиками, нажми кнопку ниже, затем «Начать»."
-                   if link else "Чтобы познакомиться с практиками, отправь сюда /start welcome."),
+                "💫 <b>Приветствую тебя!</b> 💫\n\n"
+                "Это бот Анны Хатор. Твоя заявка на вступление в канал получена\n\n"
+                "Приглашаю тебя в мир звуковых и сенсорных практик, где начинается путь к себе, внутренней гармонии и новому состоянию\n\n"
+                + ("Если чувствуешь отклик, нажми кнопку ниже и начни знакомство с практиками 💛"
+                   if link else "Если чувствуешь отклик, отправь сюда /start welcome и начни знакомство с практиками 💛"),
                 reply_markup=markup,request_timeout=12)
         except Exception as exc:
             logging.info("Приветствие по заявке не доставлено (%s); одобрение продолжается.",type(exc).__name__)
